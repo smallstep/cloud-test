@@ -12,6 +12,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Azure resource group / location (Bicep is deployed at RG scope).
 AZ_RG="${AZ_RG:-vtpm-ssh-rg}"
 AZ_LOCATION="${AZ_LOCATION:-eastus2}"
+# Optional: name the Azure subscription, in place of the CLI's current default.
+AZ_SUB_ARGS=()
+[[ -n "${AZ_SUBSCRIPTION:-}" ]] && AZ_SUB_ARGS=(--subscription "$AZ_SUBSCRIPTION")
 
 # Resolve the IaC directory + provisioner for a cloud.
 iac_dir() {
@@ -28,7 +31,7 @@ cloud_output() {
   local cloud="$1" key="$2"
   case "$cloud" in
     aws|gcp) terraform -chdir="$(iac_dir "$cloud")" output -raw "$key" ;;
-    azure)   az deployment group show -g "$AZ_RG" -n vtpm-ssh \
+    azure)   az deployment group show -g "$AZ_RG" -n vtpm-ssh ${AZ_SUB_ARGS[@]+"${AZ_SUB_ARGS[@]}"} \
                --query "properties.outputs.${key}.value" -o tsv ;;
   esac
 }
