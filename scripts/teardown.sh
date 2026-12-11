@@ -26,11 +26,27 @@ destroy_one() {
       ;;
     azure)
       log "az group delete → $AZ_RG"
-      az group delete -n "$AZ_RG" --yes -o none
+      az group delete -n "$AZ_RG" --yes ${AZ_SUB_ARGS[@]+"${AZ_SUB_ARGS[@]}"} -o none
       ;;
     *) die "unknown cloud '$cloud'" ;;
   esac
+  signd_cleanup "$cloud"
   log "$cloud torn down"
+}
+
+# The signd path keeps small local files for each VM (scripts/signd/lib.sh), and
+# the VM is a device in your signd team. The VM's vTPM, with the device key and
+# the SPIRE Server's CA key in it, is gone with the VM. The inventory record is
+# not: signd never reaches into your cloud account, so you revoke it there.
+signd_cleanup() {
+  local cloud="$1" dir="${SIGND_STATE_DIR:-$REPO_ROOT/.signd}" id=""
+  [[ -d "$dir" ]] || return 0
+  [[ -s "$dir/$cloud.device-id" ]] && id="$(cat "$dir/$cloud.device-id")"
+  rm -f "$dir/$cloud".*
+  # When no VM has files left, remove the directory (and the copy of the root).
+  if ! ls "$dir" | grep -qv '^signd\.'; then rm -rf "$dir"; fi
+  [[ -n "$id" ]] && warn "signd: the $cloud VM was device $id. Revoke it in your team's inventory (Servers)."
+  return 0
 }
 
 CLOUD="${1:?usage: teardown.sh <aws|gcp|azure|all>}"
