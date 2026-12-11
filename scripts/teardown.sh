@@ -45,7 +45,7 @@ signd_cleanup() {
   rm -f "$dir/$cloud".*
   # When no VM has files left, remove the directory (and the copy of the root).
   if ! ls "$dir" | grep -qv '^signd\.'; then rm -rf "$dir"; fi
-  [[ -n "$id" ]] && warn "signd: the $cloud VM was device $id. Revoke it in your team's inventory (Servers)."
+  [[ -n "$id" ]] && warn "signd: the $cloud VM was device $id. Revoke it in your team's inventory (Servers), then remove it from the team's SPIRE servers (server_device_ids)."
   return 0
 }
 

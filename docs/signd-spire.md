@@ -138,6 +138,10 @@ PUT /v1/org/spire
   is for this trust domain only, and you cannot change the trust domain later.
 - `server_device_ids` lists the VMs that can get a SPIRE Server CA. Add each
   new VM to the list. Send the full list each time.
+- When you revoke a device, signd keeps it in `server_device_ids`, but it
+  refuses all SPIRE requests from that device. signd refuses a save of the
+  list while the list contains a revoked device (`422`). Remove the revoked
+  devices from the list when you send it.
 - `require_attested_ca_key` tells signd to refuse a CA for a key that the TPM
   of the VM did not attest. Keep it `true`.
 
@@ -217,8 +221,8 @@ scripts/teardown.sh all
 The teardown deletes each VM with its vTPM. The device key and the CA key of
 the SPIRE Server go with the vTPM. The teardown also removes the local files in
 `.signd/`. It prints the device ID of each VM: **revoke those devices in
-signd** (Servers). signd does not connect to your cloud account, thus it cannot
-know that a VM is gone.
+signd** (Servers), then remove them from `server_device_ids` (step 4). signd
+does not connect to your cloud account, thus it cannot know that a VM is gone.
 
 You can also keep the VMs. A SPIRE Server that continues to operate is the
 purpose of this path. But the VMs increase the costs of your cloud account.
@@ -302,6 +306,9 @@ In normal operation the effect of a revocation comes with these times:
 
 A revoked VM cannot enroll again with its old token. Make a new VM, or a new
 pairing token.
+
+After the test, remove the revoked device from `server_device_ids` (step 4).
+Until you do, signd refuses each save of the list.
 
 ## Costs
 
