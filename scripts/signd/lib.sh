@@ -3,7 +3,7 @@
 # Sourced by ek-fingerprint.sh / enroll.sh / setup-spire.sh / prove.sh.
 #
 # Configuration comes from the environment, like the SaaS path:
-#   SIGND_URL                 the signd cell, e.g. https://fr.signd.smallstep.com
+#   SIGND_URL                 the URL of your team's signd cell, https://<cell>
 #   SIGND_TEAM                your team's slug
 #   SIGND_PAIRING_TOKEN_FILE  a file that holds one pairing token (enroll.sh only)
 #   SPIRE_TRUST_DOMAIN        the trust domain you set for the team in signd

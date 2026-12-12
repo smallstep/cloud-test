@@ -265,7 +265,9 @@ makes them for SPIRE only, and only the `spire` user can use them.
   `Standard_B2als_v2`): on each cloud the SPIRE Server got a P-384 CA with its
   key in the vTPM, and signd recorded the key attestation in its log. On GCP
   and AWS, the EK fingerprint from the API of the cloud was the same as the EK
-  fingerprint that the VM reported.
+  fingerprint that the VM reported. A second run downloaded the agent and the
+  four plugins from a signd release, with the SHA-256 values set as above. It
+  gave the same results on the three clouds.
 
 ### What is proven, and what is not
 
