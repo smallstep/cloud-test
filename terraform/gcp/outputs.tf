@@ -17,3 +17,13 @@ output "ssh_user" {
   value       = var.ssh_user
   description = "Admin/provisioning user (key-based). The operator logs in as `operator` via the SSH cert."
 }
+
+output "zone" {
+  value       = google_compute_instance.vm.zone
+  description = "Zone of the instance."
+}
+
+output "project_id" {
+  value       = var.project_id
+  description = "Project of the instance."
+}

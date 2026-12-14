@@ -12,3 +12,8 @@ output "ssh_user" {
   value       = "ubuntu"
   description = "Admin/provisioning user (key-based). The operator logs in as `operator` via the SSH cert."
 }
+
+output "region" {
+  value       = var.region
+  description = "Region of the instance — the EC2 API calls for this VM use it."
+}

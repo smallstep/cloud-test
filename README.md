@@ -18,8 +18,13 @@ Each identity has its root in **TPM 2.0** hardware:
   key. Thus the server accepts each enrolled, high-assurance device. The server
   refuses all other devices.
 
-The repository shows two functions only: **ACME Device Attestation** and **SSH
-device identity**.
+The repository shows two functions on this path: **ACME Device Attestation**
+and **SSH device identity**.
+
+A second path uses the same VMs with **signd**. Each VM enrolls into a signd
+team by its vTPM and runs a stock **SPIRE Server**. signd is the trust root of
+that server, and the CA key of the server stays in the vTPM. Refer to
+[The signd path](#the-signd-path-a-hardware-bound-spire-server).
 
 ```
 Operator laptop (TPM)                          Cloud VM (vTPM)
@@ -93,6 +98,39 @@ You must have these items:
 | **GCP** | Shielded VM | [`terraform/gcp/`](terraform/gcp/) |
 | **Azure** | Trusted Launch (Gen2 + vTPM + Secure Boot) | [`azure/`](azure/) (Bicep) |
 
+## The signd path: a hardware-bound SPIRE Server
+
+This path does not change the SSH path. It uses the same IaC, and
+`provision.sh` and `teardown.sh`.
+
+```bash
+export TF_VAR_ssh_public_key="$(cat ~/.ssh/id_ed25519.pub)"
+export SIGND_URL=https://<your-signd-cell>
+export SIGND_TEAM=<your-team-slug>
+export SPIRE_TRUST_DOMAIN=<a name in your team's verified domain>
+
+scripts/provision.sh             gcp   # bring up the vTPM VM
+scripts/signd/ek-fingerprint.sh  gcp   # the vTPM fingerprint, read from the cloud API
+#   → in signd: make a pairing token for that fingerprint, save it in a file
+export SIGND_PAIRING_TOKEN_FILE=./pairing-token.txt
+scripts/signd/enroll.sh          gcp   # install signd-agent + enroll; prints the device ID
+#   → in signd: set the trust domain, and put the device ID in the SPIRE servers
+scripts/signd/setup-spire.sh     gcp   # stock SPIRE Server + Agent, signd as the trust root
+scripts/signd/prove.sh           gcp   # ✅ the SVID chains to your signd root · ✅ CA key in the vTPM
+
+scripts/teardown.sh all                # leave nothing running
+```
+
+The script `scripts/signd/prove.sh` gets an X.509-SVID for a sample workload.
+It verifies the chain against the SPIRE root that signd publishes for your
+team. It reads the record of the SPIRE Server CA from the transparency log of
+signd. It shows that signd refuses a CA for a software key. When VMs in two
+clouds run SPIRE, it shows that each SVID verifies with the bundle of the
+other server.
+
+The full procedure, the trust model and the costs are in
+[docs/signd-spire.md](docs/signd-spire.md).
+
 ## Layout
 
 ```
@@ -104,9 +142,15 @@ scripts/
   setup-ssh-identity.sh             # trust the SSH user CA + create the cert-only operator
   prove.sh                          # in with the cert; refused without it
   teardown.sh                       # destroy (per cloud, or `all`)
+  signd/
+    ek-fingerprint.sh               # the vTPM fingerprint, for a signd pairing token
+    enroll.sh                       # install signd-agent + enroll the VM into your signd team
+    setup-spire.sh                  # stock SPIRE Server + Agent, signd as the trust root
+    prove.sh                        # the SVID chains to your signd root; the CA key is in the vTPM
 docs/
   ssh-device-identity.md            # how the SSH gate operates, server + operator sides
   acme-da.md                        # how the VM vTPM enrolls (device-attest-01), per cloud
+  signd-spire.md                    # the signd path: procedure, trust model, costs
   scope.md                          # what this repository is and is not
   trust-model.md                    # what is trusted, and why you cannot log in without the cert
 ```

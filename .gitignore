@@ -16,3 +16,6 @@ known_hosts*
 .DS_Store
 Thumbs.db
 *.swp
+
+# signd path: local state between steps (scripts/signd/lib.sh)
+.signd/
