@@ -6,7 +6,11 @@
 #   SIGND_URL                 the URL of your team's signd cell, https://<cell>
 #   SIGND_TEAM                your team's slug
 #   SIGND_PAIRING_TOKEN_FILE  a file that holds one pairing token (enroll.sh only)
+#   SIGND_RELEASE_TAG         the signd-agent release to install, and its
+#   SIGND_RELEASE_VERSION     version (the release signature is checked)
 #   SPIRE_TRUST_DOMAIN        the trust domain you set for the team in signd
+#   SPIRE_BUNDLE_SHA256       optional; a pin for the team's SPIRE root
+#                             (setup-spire.sh only)
 #   SPIRE_VERSION             optional; the pinned default is below
 set -euo pipefail
 SIGND_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,10 +31,18 @@ fi
 # signd: the agent package and the SPIRE plugins, all from one signd-agent
 # release. Each cell serves its releases at <cell>/dl/signd-agent/<tag>/. The
 # files are signd-agent_<version>_amd64.deb and <plugin>_<version>_linux_amd64.
-# The SHA-256 values pin that release: the scripts refuse a file whose hash is
-# different.
+#
+# The cell that serves the files also serves their hashes (SHA256SUMS). A hash
+# from the cell shows only that the file came from the cell. Thus the scripts
+# check the release signature first: SHA256SUMS must have a signature from the
+# release key of signd-agent, and the public half of that key is a file in THIS
+# repository (signd-agent-release.pub), not a download. The scripts then refuse
+# a file whose SHA-256 is not in the signed SHA256SUMS.
 SIGND_RELEASE_TAG="${SIGND_RELEASE_TAG:-}"
 SIGND_RELEASE_VERSION="${SIGND_RELEASE_VERSION:-}"
+SIGND_RELEASE_PUBKEY="${SIGND_RELEASE_PUBKEY:-$SIGND_HERE/signd-agent-release.pub}"
+# Optional: your own SHA-256 for a file. If you set one, it must also be the
+# value in the signed SHA256SUMS.
 SIGND_AGENT_DEB_SHA256="${SIGND_AGENT_DEB_SHA256:-}"
 SIGND_UPSTREAMAUTHORITY_SHA256="${SIGND_UPSTREAMAUTHORITY_SHA256:-}"
 SIGND_NODEATTESTOR_SERVER_SHA256="${SIGND_NODEATTESTOR_SERVER_SHA256:-}"
@@ -50,7 +62,49 @@ signd_release_url() { printf '%s/dl/signd-agent/%s/%s' "$SIGND_URL" "$SIGND_RELE
 signd_require_release() {
   [[ -n "$SIGND_DEV_BIN_DIR" ]] && { [[ -d "$SIGND_DEV_BIN_DIR" ]] || die "SIGND_DEV_BIN_DIR is not a directory"; return 0; }
   [[ -n "$SIGND_RELEASE_TAG" && -n "$SIGND_RELEASE_VERSION" ]] \
-    || die "no signd release is pinned: export SIGND_RELEASE_TAG, SIGND_RELEASE_VERSION and the SHA-256 values (see scripts/signd/lib.sh)"
+    || die "no signd release is set: export SIGND_RELEASE_TAG and SIGND_RELEASE_VERSION (see docs/signd-spire.md)"
+}
+
+# Get SHA256SUMS of the release and its signature from the cell, and check the
+# signature with the release key from this repository. Sets SIGND_RELEASE_SUMS
+# to the text of the signed SHA256SUMS. Runs on your machine, not on the VM.
+#
+# The signature file is a Sigstore bundle. Its messageSignature.signature is an
+# ECDSA signature over SHA256SUMS, which `openssl dgst -verify` can check.
+SIGND_RELEASE_SUMS=""
+signd_release_verify() {
+  local work sig
+  [[ -s "$SIGND_RELEASE_PUBKEY" ]] || die "the release key is absent: $SIGND_RELEASE_PUBKEY"
+  work="$(mktemp -d)"
+  if ! curl -fsSL -o "$work/SHA256SUMS" "$(signd_release_url SHA256SUMS)" \
+     || ! curl -fsSL -o "$work/bundle.json" "$(signd_release_url SHA256SUMS.sigstore.json)"; then
+    rm -rf "$work"
+    die "could not get SHA256SUMS and its signature for the release $SIGND_RELEASE_TAG from $SIGND_URL"
+  fi
+  sig="$(jq -r '.messageSignature.signature // empty' "$work/bundle.json" 2>/dev/null | tr -d '\r\n')"
+  if [[ -z "$sig" ]] || ! openssl base64 -d -A -out "$work/sig.der" <<<"$sig" 2>/dev/null \
+     || ! openssl dgst -sha256 -verify "$SIGND_RELEASE_PUBKEY" -signature "$work/sig.der" "$work/SHA256SUMS" >/dev/null 2>&1; then
+    rm -rf "$work"
+    die "SHA256SUMS of the release $SIGND_RELEASE_TAG has no good signature from the release key ($SIGND_RELEASE_PUBKEY). Do not install this release."
+  fi
+  SIGND_RELEASE_SUMS="$(tr -d '\r' <"$work/SHA256SUMS")"
+  rm -rf "$work"
+  log "the release $SIGND_RELEASE_TAG: SHA256SUMS has a good signature from the release key"
+}
+
+# signd_release_sha256 <file name> [your SHA-256]: print the SHA-256 that the
+# signed SHA256SUMS gives for one file of the release. Call signd_release_verify
+# first. The name must be in the list exactly one time.
+signd_release_sha256() {
+  local name="$1" own="${2:-}" sum
+  [[ -n "$SIGND_RELEASE_SUMS" ]] || die "signd_release_sha256: the release signature is not checked yet"
+  sum="$(awk -v n="$name" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1; c++ } END { if (c != 1) exit 1 }' <<<"$SIGND_RELEASE_SUMS")" \
+    || die "the signed SHA256SUMS of the release $SIGND_RELEASE_TAG does not list $name one time. Is SIGND_RELEASE_VERSION correct?"
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || die "the signed SHA256SUMS has no SHA-256 for $name"
+  if [[ -n "$own" && "$(tr 'A-F' 'a-f' <<<"$own")" != "$sum" ]]; then
+    die "$name: your SHA-256 ($own) is not the one in the signed SHA256SUMS ($sum)"
+  fi
+  printf '%s' "$sum"
 }
 
 # ---- Sample workload --------------------------------------------------------
@@ -143,16 +197,34 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 device_id() { jq -r '.device_id // empty' "$HOST_JSON" 2>/dev/null; }
 
-# wait_log <unit> <since> <pattern> <seconds>: print the newest journal line of
-# the unit that matches the pattern, or nothing after the time is up.
+# A refusal by signd: "signd: <reason> (403 <problem type>)". It is final: to
+# wait or to try again does not help.
+SIGND_REFUSAL='signd: [^"]*\(403 '
+
+# unit_log <unit> <since> <pattern>: print the newest journal line of the unit
+# that matches the pattern.
+unit_log() {
+  journalctl -u "$1" --since "$2" --no-pager -o cat 2>/dev/null | grep -E "$3" | tail -1 || true
+}
+
+# wait_log <unit> <since> <pattern> <seconds> [fatal pattern]: wait for a
+# journal line of the unit that matches the pattern, and print the newest one.
+# Other lines do not stop the wait: an error that SPIRE gets over (it tries
+# again, or systemd starts the unit again) is not a failure. The wait stops
+# early, with status 1, only for a line that matches the fatal pattern: that
+# line is printed. After the time is up, the status is 1 and nothing is printed.
 wait_log() {
-  local unit="$1" since="$2" pattern="$3" secs="$4" line=""
+  local unit="$1" since="$2" pattern="$3" secs="$4" fatal="${5:-}" line=""
   for _ in $(seq 1 "$secs"); do
-    line="$(journalctl -u "$unit" --since "$since" --no-pager -o cat 2>/dev/null | grep -E "$pattern" | tail -1 || true)"
-    [[ -n "$line" ]] && break
+    line="$(unit_log "$unit" "$since" "$pattern")"
+    [[ -n "$line" ]] && { printf '%s' "$line"; return 0; }
+    if [[ -n "$fatal" ]]; then
+      line="$(unit_log "$unit" "$since" "$fatal")"
+      [[ -n "$line" ]] && { printf '%s' "$line"; return 1; }
+    fi
     sleep 1
   done
-  printf '%s' "$line"
+  return 1
 }
 
 # ensure_entry <trust domain> <path> <token>: the sample workload has exactly
