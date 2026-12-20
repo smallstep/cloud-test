@@ -47,6 +47,11 @@ You must have these items:
 - A **verified domain** in that team. The SPIRE trust domain must be that
   domain or a name below it.
 
+Two steps are not script steps: the pairing token (step 2) and the SPIRE
+values of the team (step 4). An owner or an admin does them in the portal of
+signd. If a different person, or an assistant, runs the scripts, the run stops
+at these two steps until the owner or the admin does them.
+
 Set the configuration in the environment:
 
 ```bash
@@ -66,6 +71,18 @@ that release:
 export SIGND_RELEASE_TAG=<tag>             # for example: agent-v1.2.3
 export SIGND_RELEASE_VERSION=<version>     # for example: 1.2.3
 ```
+
+The cell lists its releases in `<cell>/dl/manifest.json`. This command prints
+the tag and the version of the newest stable release:
+
+```bash
+curl -fsS "$SIGND_URL/dl/manifest.json" \
+  | jq -r '.channels.stable.releases[0] | "\(.tag) \(.version)"'
+# → agent-v1.2.3 1.2.3
+```
+
+The manifest only gives the name of a release. The scripts check the signature
+of that release before they install a file from it.
 
 The cell that serves the files also serves their hashes (`SHA256SUMS`). A hash
 from the cell shows only that a file came from the cell. Thus the scripts check
@@ -109,6 +126,19 @@ scripts/provision.sh gcp
 This is the same VM as in the SSH path. No new port is open: the SPIRE Server
 listens only on the loopback address of the VM.
 
+For AWS and GCP, the VM is in `terraform/`. For Azure, `provision.sh` uses the
+Bicep file in `azure/`, not Terraform. Set the resource group, and the
+subscription if it is not the default of the Azure CLI:
+
+```bash
+export AZ_RG=<a new resource group>
+export AZ_LOCATION=eastus2
+export AZ_SUBSCRIPTION=<subscription ID>
+```
+
+To let only your address connect to port 22, set
+`TF_VAR_ssh_ingress_cidr=<your IP>/32` for each cloud.
+
 ### 2. Read the fingerprint of the vTPM, and make a pairing token for it
 
 ```bash
@@ -120,7 +150,7 @@ cloud**, not from the VM. It prints the fingerprint that signd uses for a TPM.
 Azure is different. Refer to [What each cloud proves](#what-each-cloud-proves).
 
 In signd, open **Servers** and make a **pairing token** for that fingerprint.
-Save the token in a file:
+Keep the host name empty. Save the token in a file:
 
 ```bash
 export SIGND_PAIRING_TOKEN_FILE=./pairing-token.txt
@@ -149,7 +179,15 @@ and also when a step fails.
 
 ### 4. Set the trust domain and the SPIRE servers of the team
 
-In signd, as an owner or an admin, set these SPIRE values for the team:
+In signd, as an owner or an admin, set the SPIRE values for the team. In the
+portal, open **Organization**, then **SPIRE**:
+
+1. Enter the **Trust domain**.
+2. Below **SPIRE servers**, select the VM.
+3. Below **CA key**, set **Require a TPM-held CA key** to on.
+4. Save.
+
+The API call for the same values is:
 
 ```http
 PUT /v1/org/spire
@@ -171,7 +209,9 @@ PUT /v1/org/spire
 - `require_attested_ca_key` tells signd to refuse a CA for a key that the TPM
   of the VM did not attest. Keep it `true`.
 
-The root is public at `GET /v1/orgs/<team>/spire-bundle`.
+The root is public at `GET /v1/orgs/<team>/spire-bundle`. Before you set the
+trust domain, the team has no root, and this URL gives `404`
+(`this team has no SPIRE root`).
 
 ### 5. Install and start SPIRE
 
@@ -197,6 +237,15 @@ On the VM, the script:
   it. The script stops when signd refuses a request, or after 90 seconds;
 - registers one entry for the sample workload (the `spire-demo` user):
   `spiffe://<trust domain>/demo/<cloud>`.
+
+To register a different SPIFFE ID, set the path and the token before you run
+the script:
+
+```bash
+export SPIRE_WORKLOAD_PATH=team-a       # default: demo
+export SPIRE_WORKLOAD_TOKEN=my-value    # default: the name of the cloud
+# → spiffe://<trust domain>/team-a/my-value
+```
 
 | Setting | Value |
 | --- | --- |
@@ -267,6 +316,10 @@ stdout in PEM:
 ```bash
 scripts/signd/prove.sh gcp > chain.pem
 ```
+
+The SVID is valid for one hour (`default_x509_svid_ttl`). If you need a chain
+that is valid at a later time, run `prove.sh` again: the SPIRE Agent gives an
+SVID that is valid at that time.
 
 To put your own value into the SPIFFE ID:
 
