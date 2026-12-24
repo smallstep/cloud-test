@@ -4,8 +4,12 @@
 #
 # On the VM, this script:
 #   1. downloads SPIRE (a pinned release; the SHA-256 is checked) and signd's
-#      SPIRE plugins (pinned; the SHA-256 is checked);
-#   2. gets the team's SPIRE root and X.509 CA from signd;
+#      SPIRE plugins. This machine first checks the signature on SHA256SUMS of
+#      the signd release with the release key in this repository. The VM then
+#      checks the SHA-256 of each plugin;
+#   2. gets the team's SPIRE root and X.509 CA from signd, over public TLS.
+#      With SPIRE_BUNDLE_SHA256, it refuses a SPIRE root that is not the one
+#      you pinned;
 #   3. lets the `spire` user use the SPIRE operations of signd-agent
 #      (`signd-agent spire allow`);
 #   4. writes server.conf and agent.conf:
@@ -23,6 +27,9 @@
 #   export SIGND_TEAM=<your-team-slug>
 #   export SPIRE_TRUST_DOMAIN=<the trust domain you set in signd>
 # Optional:
+#   SPIRE_BUNDLE_SHA256            the SHA-256 of the team's SPIRE root, as
+#                                  signd serves it. Without this pin, the VM
+#                                  trusts the web PKI for the root.
 #   SPIRE_VERSION, SPIRE_SHA256    a different SPIRE release
 #   SPIRE_WORKLOAD_PATH            default: demo
 #   SPIRE_WORKLOAD_TOKEN           default: the cloud name
@@ -41,6 +48,12 @@ case "$SPIRE_KEY_MANAGER" in
   disk) warn "SPIRE_KEY_MANAGER=disk: the SPIRE Server's CA key will be a FILE on the VM, not a key in the vTPM." ;;
   *) die "SPIRE_KEY_MANAGER must be tpm or disk" ;;
 esac
+SPIRE_BUNDLE_SHA256="$(tr 'A-F' 'a-f' <<<"${SPIRE_BUNDLE_SHA256:-}")"
+if [[ -z "$SPIRE_BUNDLE_SHA256" ]]; then
+  warn "SPIRE_BUNDLE_SHA256 is not set: the VM gets the team's SPIRE root over public TLS and trusts the web PKI for it."
+elif [[ ! "$SPIRE_BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+  die "SPIRE_BUNDLE_SHA256 must be 64 hexadecimal digits (the sha256sum of the team's spire-bundle)"
+fi
 TOKEN="${SPIRE_WORKLOAD_TOKEN:-$CLOUD}"
 signd_check_segment SPIRE_WORKLOAD_PATH "$SPIRE_WORKLOAD_PATH"
 signd_check_segment SPIRE_WORKLOAD_TOKEN "$TOKEN"
@@ -55,7 +68,7 @@ PLUGINS=(signd-upstreamauthority signd-nodeattestor-server signd-nodeattestor-ag
 # "<name> <url or -> <sha256 or ->".
 PLUGIN_LINES=""
 if [[ -n "$SIGND_DEV_BIN_DIR" ]]; then
-  warn "development build: uploading the plugins from $SIGND_DEV_BIN_DIR (no pinned hash)"
+  warn "development build: uploading the plugins from $SIGND_DEV_BIN_DIR (no signature check, no hash)"
   ssh_admin "$VM" "rm -rf /tmp/signd-plugins && mkdir -m 0700 /tmp/signd-plugins"
   for p in "${PLUGINS[@]}"; do
     [[ -s "$SIGND_DEV_BIN_DIR/$p" ]] || die "SIGND_DEV_BIN_DIR has no $p"
@@ -63,10 +76,13 @@ if [[ -n "$SIGND_DEV_BIN_DIR" ]]; then
     PLUGIN_LINES+="$p - -;"
   done
 else
+  # The hashes come from SHA256SUMS only after its signature is good.
+  signd_release_verify
   for p in "${PLUGINS[@]}"; do
     var="$(tr 'a-z-' 'A-Z_' <<<"$p")_SHA256"
-    [[ -n "${!var:-}" ]] || die "export $var (the SHA-256 of ${p}_${SIGND_RELEASE_VERSION}_linux_amd64)"
-    PLUGIN_LINES+="$p $(signd_release_url "${p}_${SIGND_RELEASE_VERSION}_linux_amd64") ${!var};"
+    file="${p}_${SIGND_RELEASE_VERSION}_linux_amd64"
+    sum="$(signd_release_sha256 "$file" "${!var:-}")"
+    PLUGIN_LINES+="$p $(signd_release_url "$file") $sum;"
   done
 fi
 
@@ -99,7 +115,7 @@ if [[ "$("$SPIRE/bin/spire-server" --version 2>&1 || true)" != "$SPIRE_VERSION" 
   rm -rf "$work"
 fi
 
-# ---- signd's SPIRE plugins (pinned, checksum checked) -----------------------
+# ---- signd's SPIRE plugins (hashes from the signed SHA256SUMS) ---------------
 install -d -m 0755 "$SPIRE/plugins" /etc/spire
 while read -r name url sum; do
   [[ -n "$name" ]] || continue
@@ -108,7 +124,7 @@ while read -r name url sum; do
     cp "/tmp/signd-plugins/$name" "$tmp"
   else
     curl -fsSL -o "$tmp" "$url"
-    echo "$sum  $tmp" | sha256sum -c - >/dev/null || fail "$name does not have the pinned SHA-256"
+    echo "$sum  $tmp" | sha256sum -c - >/dev/null || fail "$name does not have the SHA-256 from the signed SHA256SUMS"
   fi
   install -m 0755 "$tmp" "$SPIRE/plugins/$name"
   rm -f "$tmp"
@@ -124,17 +140,37 @@ install -d -m 0700 -o spire -g spire /var/lib/spire/server
 install -d -m 0755 -o spire -g spire /var/lib/spire/agent/public
 
 # ---- the team's SPIRE root and X.509 CA, from signd -------------------------
-fetch_pem() { # url file what
-  local tmp
+# Each file comes over public TLS: the web PKI vouches for it. A pin (the
+# SHA-256 of the file as signd serves it) replaces that trust for one file.
+fetch_pem() { # url file what [pinned sha256]
+  local tmp got
   tmp="$(mktemp)"
   curl -fsS -o "$tmp" "$1" || fail "could not get $3 from $1. Did you set the trust domain for the team in signd?"
   openssl x509 -in "$tmp" -noout 2>/dev/null || fail "$3 from $1 is not a certificate"
+  got="$(sha256sum "$tmp" | cut -d' ' -f1)"
+  if [[ -n "${4:-}" && "$got" != "$4" ]]; then
+    rm -f "$tmp"
+    fail "$3 from $1 has the SHA-256 $got, not the pinned $4. It is not installed."
+  fi
   install -m 0644 "$tmp" "$2"
   rm -f "$tmp"
 }
-fetch_pem "$SIGND_URL/v1/orgs/$SIGND_TEAM/spire-bundle" /etc/spire/spire-bundle.pem "the team's SPIRE root"
+fetch_pem "$SIGND_URL/v1/orgs/$SIGND_TEAM/spire-bundle" /etc/spire/spire-bundle.pem "the team's SPIRE root" "$BUNDLE_SHA256"
 fetch_pem "$SIGND_URL/v1/orgs/$SIGND_TEAM/x509-ca" /etc/spire/team-x509-ca.pem "the team's X.509 CA"
-openssl x509 -in /etc/spire/spire-bundle.pem -noout -ext nameConstraints 2>/dev/null | grep -Eq "URI:$TD[[:space:]]*\$" \
+if [[ -n "$BUNDLE_SHA256" ]]; then
+  say "the team's SPIRE root has the pinned SHA-256"
+else
+  say "the team's SPIRE root has the SHA-256 $(sha256sum /etc/spire/spire-bundle.pem | cut -d' ' -f1). It is not pinned. To pin it, compare this value with one from a different source, then export SPIRE_BUNDLE_SHA256."
+fi
+# The root permits the SPIFFE IDs of one trust domain: its name constraints
+# list "URI:<trust domain>" below "Permitted". Compare the full name as text. A
+# pattern is not safe here: each "." of the trust domain would match any
+# character.
+permitted="$(openssl x509 -in /etc/spire/spire-bundle.pem -noout -ext nameConstraints 2>/dev/null | awk '
+  /Permitted:/ { p = 1; next }
+  /Excluded:/  { p = 0; next }
+  p && /^[[:space:]]*URI:/ { sub(/^[[:space:]]*URI:/, ""); sub(/[[:space:]]+$/, ""); print }')"
+grep -Fxq -- "$TD" <<<"$permitted" \
   || fail "the team's SPIRE root is not for the trust domain $TD"
 
 # ---- signd-agent: let the spire user use the SPIRE operations ---------------
@@ -222,6 +258,16 @@ plugins {
 }
 CONF
 
+# ---- systemd units -----------------------------------------------------------
+# The two services run as the spire user. They can write only below
+# /var/lib/spire (and in a /tmp of their own), they do not see /home and
+# /root, and they have no capabilities.
+UNIT_HARDENING="NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/spire
+CapabilityBoundingSet="
 cat >/etc/systemd/system/spire-server.service <<UNIT
 [Unit]
 Description=SPIRE Server
@@ -233,7 +279,7 @@ User=spire
 ExecStart=$SPIRE/bin/spire-server run -config /etc/spire/server.conf
 Restart=on-failure
 RestartSec=5
-NoNewPrivileges=true
+$UNIT_HARDENING
 
 [Install]
 WantedBy=multi-user.target
@@ -249,7 +295,7 @@ User=spire
 ExecStart=$SPIRE/bin/spire-agent run -config /etc/spire/agent.conf
 Restart=on-failure
 RestartSec=5
-NoNewPrivileges=true
+$UNIT_HARDENING
 
 [Install]
 WantedBy=multi-user.target
@@ -260,23 +306,29 @@ systemctl enable spire-server spire-agent >/dev/null 2>&1
 # ---- start, and wait for the proof in the logs -------------------------------
 systemctl reset-failed spire-server spire-agent 2>/dev/null || true
 systemctl restart spire-server
+# Wait for the line that tells the CA is prepared. An error line alone does not
+# stop the wait: SPIRE can get over it. Only a refusal by signd stops it early.
+if ! line="$(wait_log spire-server "$STARTED" 'X509 CA prepared' 90 "$SIGND_REFUSAL")"; then
+  [[ -n "$line" ]] && fail "signd refused to sign the SPIRE Server's CA: $line"
+  fail "signd did not sign the SPIRE Server's CA in 90 s (see: journalctl -u spire-server). The last error: $(unit_log spire-server "$STARTED" 'level=error')"
+fi
 # "prepared" tells whether the CA is self-signed. With signd it is not.
-line="$(wait_log spire-server "$STARTED" 'X509 CA prepared|level=error' 90)"
 grep -q 'self_signed=false' <<<"$line" \
-  || fail "signd did not sign the SPIRE Server's CA: ${line:-no answer in 90 s (see: journalctl -u spire-server)}"
+  || fail "signd did not sign the SPIRE Server's CA: $line"
 say "SPIRE Server: its CA ($KEY_TYPE) is signed by signd"
 
 systemctl restart spire-agent
-line="$(wait_log spire-agent "$STARTED" 'Node attestation was successful|level=error' 90)"
-grep -q 'Node attestation was successful' <<<"$line" \
-  || fail "the SPIRE Agent did not attest: ${line:-no answer in 90 s (see: journalctl -u spire-agent)}"
+if ! line="$(wait_log spire-agent "$STARTED" 'Node attestation was successful' 90 "$SIGND_REFUSAL")"; then
+  [[ -n "$line" ]] && fail "signd refused the attestation of the SPIRE Agent: $line"
+  fail "the SPIRE Agent did not attest in 90 s (see: journalctl -u spire-agent). The last error: $(unit_log spire-agent "$STARTED" 'level=error')"
+fi
 say "SPIRE Agent: attested as spiffe://$TD/spire/agent/signd/$(device_id)"
 
 ensure_entry "$TD" "$WORKLOAD_PATH" "$WORKLOAD_TOKEN"
 REMOTE
 } | remote_root "$VM" SIGND_URL="$SIGND_URL" SIGND_TEAM="$SIGND_TEAM" \
       SPIRE_TRUST_DOMAIN="$SPIRE_TRUST_DOMAIN" SPIRE_VERSION="$SPIRE_VERSION" SPIRE_SHA256="$SPIRE_SHA256" \
-      KEY_MANAGER="$SPIRE_KEY_MANAGER" PLUGIN_LINES="$PLUGIN_LINES" \
+      KEY_MANAGER="$SPIRE_KEY_MANAGER" PLUGIN_LINES="$PLUGIN_LINES" BUNDLE_SHA256="$SPIRE_BUNDLE_SHA256" \
       WORKLOAD_PATH="$SPIRE_WORKLOAD_PATH" WORKLOAD_TOKEN="$TOKEN"
 
 log "SPIRE runs on the $CLOUD VM. The sample workload is spiffe://$SPIRE_TRUST_DOMAIN/$SPIRE_WORKLOAD_PATH/$TOKEN"

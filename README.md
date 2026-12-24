@@ -108,6 +108,7 @@ export TF_VAR_ssh_public_key="$(cat ~/.ssh/id_ed25519.pub)"
 export SIGND_URL=https://<your-signd-cell>
 export SIGND_TEAM=<your-team-slug>
 export SPIRE_TRUST_DOMAIN=<a name in your team's verified domain>
+export SIGND_RELEASE_TAG=<tag> SIGND_RELEASE_VERSION=<version>   # the signd-agent release to install
 
 scripts/provision.sh             gcp   # bring up the vTPM VM
 scripts/signd/ek-fingerprint.sh  gcp   # the vTPM fingerprint, read from the cloud API
@@ -147,6 +148,7 @@ scripts/
     enroll.sh                       # install signd-agent + enroll the VM into your signd team
     setup-spire.sh                  # stock SPIRE Server + Agent, signd as the trust root
     prove.sh                        # the SVID chains to your signd root; the CA key is in the vTPM
+    signd-agent-release.pub         # the release key of signd-agent; the scripts check each release with it
 docs/
   ssh-device-identity.md            # how the SSH gate operates, server + operator sides
   acme-da.md                        # how the VM vTPM enrolls (device-attest-01), per cloud

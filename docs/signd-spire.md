@@ -47,6 +47,11 @@ You must have these items:
 - A **verified domain** in that team. The SPIRE trust domain must be that
   domain or a name below it.
 
+Two steps are not script steps: the pairing token (step 2) and the SPIRE
+values of the team (step 4). An owner or an admin does them in the portal of
+signd. If a different person, or an assistant, runs the scripts, the run stops
+at these two steps until the owner or the admin does them.
+
 Set the configuration in the environment:
 
 ```bash
@@ -59,22 +64,54 @@ export SPIRE_TRUST_DOMAIN=spire.example.com     # in your verified domain
 The scripts install `signd-agent` and the SPIRE plugins of signd from one
 release, at `<cell>/dl/signd-agent/<tag>/`. Use a release that contains the
 four plugins (`signd-upstreamauthority`, `signd-nodeattestor-server`,
-`signd-nodeattestor-agent`, `signd-keymanager`). Set the tag, the version and
-the SHA-256 of each file from the `SHA256SUMS` file of that release:
+`signd-nodeattestor-agent`, `signd-keymanager`). Set the tag and the version of
+that release:
 
 ```bash
-export SIGND_RELEASE_TAG=<tag>
-export SIGND_RELEASE_VERSION=<version>
-export SIGND_AGENT_DEB_SHA256=<sha256>
-export SIGND_UPSTREAMAUTHORITY_SHA256=<sha256>
-export SIGND_NODEATTESTOR_SERVER_SHA256=<sha256>
-export SIGND_NODEATTESTOR_AGENT_SHA256=<sha256>
-export SIGND_KEYMANAGER_SHA256=<sha256>
+export SIGND_RELEASE_TAG=<tag>             # for example: agent-v1.2.3
+export SIGND_RELEASE_VERSION=<version>     # for example: 1.2.3
 ```
+
+The cell lists its releases in `<cell>/dl/manifest.json`. This command prints
+the tag and the version of the newest stable release:
+
+```bash
+curl -fsS "$SIGND_URL/dl/manifest.json" \
+  | jq -r '.channels.stable.releases[0] | "\(.tag) \(.version)"'
+# → agent-v1.2.3 1.2.3
+```
+
+The manifest only gives the name of a release. The scripts check the signature
+of that release before they install a file from it.
+
+The cell that serves the files also serves their hashes (`SHA256SUMS`). A hash
+from the cell shows only that a file came from the cell. Thus the scripts check
+the **signature of the release** before they use a hash:
+
+- The release key of `signd-agent` signs the `SHA256SUMS` file of each release.
+  The public half of that key is a file in this repository:
+  [`scripts/signd/signd-agent-release.pub`](../scripts/signd/signd-agent-release.pub).
+  The scripts do not download the key.
+- On your machine, `enroll.sh` and `setup-spire.sh` get `SHA256SUMS` and its
+  signature (`SHA256SUMS.sigstore.json`) from the cell. They check the
+  signature with `openssl` and the key from this repository. They stop if the
+  signature is not good.
+- On the VM, the scripts refuse a file whose SHA-256 is not the value in the
+  signed `SHA256SUMS`.
+
+If signd changes its release key, replace the key file in your copy of this
+repository, or set `SIGND_RELEASE_PUBKEY` to a different file. Get the new key
+from a source that is not the release that you examine.
+
+You can also give a SHA-256 of your own for a file: `SIGND_AGENT_DEB_SHA256`,
+`SIGND_UPSTREAMAUTHORITY_SHA256`, `SIGND_NODEATTESTOR_SERVER_SHA256`,
+`SIGND_NODEATTESTOR_AGENT_SHA256`, `SIGND_KEYMANAGER_SHA256`. A value that you
+set must also be the value in the signed `SHA256SUMS`.
 
 If you have the `.deb` and the four plugin files on your machine, set
 `SIGND_DEV_BIN_DIR` to their directory. The scripts then upload those files
-and do not download a release.
+and do not download a release. The scripts do not check a signature or a hash
+for those files.
 
 ## Steps
 
@@ -89,6 +126,19 @@ scripts/provision.sh gcp
 This is the same VM as in the SSH path. No new port is open: the SPIRE Server
 listens only on the loopback address of the VM.
 
+For AWS and GCP, the VM is in `terraform/`. For Azure, `provision.sh` uses the
+Bicep file in `azure/`, not Terraform. Set the resource group, and the
+subscription if it is not the default of the Azure CLI:
+
+```bash
+export AZ_RG=<a new resource group>
+export AZ_LOCATION=eastus2
+export AZ_SUBSCRIPTION=<subscription ID>
+```
+
+To let only your address connect to port 22, set
+`TF_VAR_ssh_ingress_cidr=<your IP>/32` for each cloud.
+
 ### 2. Read the fingerprint of the vTPM, and make a pairing token for it
 
 ```bash
@@ -100,7 +150,7 @@ cloud**, not from the VM. It prints the fingerprint that signd uses for a TPM.
 Azure is different. Refer to [What each cloud proves](#what-each-cloud-proves).
 
 In signd, open **Servers** and make a **pairing token** for that fingerprint.
-Save the token in a file:
+Keep the host name empty. Save the token in a file:
 
 ```bash
 export SIGND_PAIRING_TOKEN_FILE=./pairing-token.txt
@@ -115,15 +165,29 @@ hour at most. A token that leaks cannot enroll a different machine.
 scripts/signd/enroll.sh gcp              # → the device ID
 ```
 
-The script installs `signd-agent` from its `.deb` (a pinned version and
-SHA-256) and `tpm-udev`. Then it does `signd-agent enroll-host` and
+The script checks the signature of the release (refer to
+[Before you start](#before-you-start)). It installs `signd-agent` from its
+`.deb`, and `tpm-udev`. Then it does `signd-agent enroll-host` and
 `signd-agent host certificate`. The script compares the fingerprint that the VM
 reports with the fingerprint from step 2. It stops if they are different. It
 prints the **device ID**. You can delete the token file now.
 
+On the VM, the pairing token is in a file below `/run` for this step only.
+`/run` is a tmpfs: the token is in the memory of the VM and not on its disk.
+Only root can read the file. The script removes the file after the enrollment,
+and also when a step fails.
+
 ### 4. Set the trust domain and the SPIRE servers of the team
 
-In signd, as an owner or an admin, set these SPIRE values for the team:
+In signd, as an owner or an admin, set the SPIRE values for the team. In the
+portal, open **Organization**, then **SPIRE**:
+
+1. Enter the **Trust domain**.
+2. Below **SPIRE servers**, select the VM.
+3. Below **CA key**, set **Require a TPM-held CA key** to on.
+4. Save.
+
+The API call for the same values is:
 
 ```http
 PUT /v1/org/spire
@@ -145,7 +209,9 @@ PUT /v1/org/spire
 - `require_attested_ca_key` tells signd to refuse a CA for a key that the TPM
   of the VM did not attest. Keep it `true`.
 
-The root is public at `GET /v1/orgs/<team>/spire-bundle`.
+The root is public at `GET /v1/orgs/<team>/spire-bundle`. Before you set the
+trust domain, the team has no root, and this URL gives `404`
+(`this team has no SPIRE root`).
 
 ### 5. Install and start SPIRE
 
@@ -157,13 +223,29 @@ On the VM, the script:
 
 - downloads **SPIRE 1.16.0** from the official release and checks the published
   SHA-256;
-- downloads the SPIRE plugins of signd (pinned) and checks their SHA-256;
+- downloads the SPIRE plugins of signd and checks their SHA-256 against the
+  signed `SHA256SUMS` of the release;
+- gets the SPIRE root and the X.509 CA of the team from signd, and makes sure
+  that the SPIRE root is for your trust domain (refer to
+  [Pin the SPIRE root](#pin-the-spire-root));
 - lets the `spire` user use the SPIRE operations of `signd-agent`
   (`signd-agent spire allow`);
 - writes `/etc/spire/server.conf` and `/etc/spire/agent.conf`, and starts
   `spire-server` and `spire-agent` under systemd;
+- waits for the SPIRE Server to get its CA from signd, and for the SPIRE Agent
+  to attest. An error in the log does not stop the script if SPIRE gets over
+  it. The script stops when signd refuses a request, or after 90 seconds;
 - registers one entry for the sample workload (the `spire-demo` user):
   `spiffe://<trust domain>/demo/<cloud>`.
+
+To register a different SPIFFE ID, set the path and the token before you run
+the script:
+
+```bash
+export SPIRE_WORKLOAD_PATH=team-a       # default: demo
+export SPIRE_WORKLOAD_TOKEN=my-value    # default: the name of the cloud
+# → spiffe://<trust domain>/team-a/my-value
+```
 
 | Setting | Value |
 | --- | --- |
@@ -176,6 +258,36 @@ On the VM, the script:
 | Datastore | SQLite, the SPIRE default |
 | Network | the server listens on `127.0.0.1:8081`; the cloud firewall does not open port 8081 |
 | Directories | `/var/lib/spire` and the agent directory are `0711`; the socket directory is `0755` |
+| systemd units | the two services run as the `spire` user with `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `ReadWritePaths=/var/lib/spire` and an empty `CapabilityBoundingSet`. They can write only below `/var/lib/spire` |
+
+#### Pin the SPIRE root
+
+The SPIRE Agent uses `/etc/spire/spire-bundle.pem` as its trust bundle. This
+file is the root that the agent trusts when it connects to the SPIRE Server
+for the first time. The script gets the file from signd over public TLS. Thus,
+without a pin, the bootstrap trusts the **web PKI**: a party that can get a TLS
+certificate for the name of the cell, and that is between the VM and the cell,
+can give the VM a different root.
+
+To remove that trust, pin the root:
+
+```bash
+export SPIRE_BUNDLE_SHA256=<sha256>
+```
+
+The value is the SHA-256 of the file that signd serves at
+`GET /v1/orgs/<team>/spire-bundle` (the output of `sha256sum`).
+
+- With the pin, the script refuses a root that has a different SHA-256. It does
+  not install that root, and it does not start SPIRE.
+- Without the pin, the script gives a warning. It also prints the SHA-256 of
+  the root that it installed.
+- Get the value from a source that does not use the connection of the VM. For
+  example, download the root on a different network when you set the trust
+  domain (step 4), and keep its SHA-256.
+- The pin is for this file only. The script also gets the X.509 CA of the team
+  over public TLS, and the configuration gives the UpstreamAuthority plugin a
+  URL for the root (`bundle_url`). The pin does not apply to them.
 
 ### 6. Do the proof
 
@@ -204,6 +316,10 @@ stdout in PEM:
 ```bash
 scripts/signd/prove.sh gcp > chain.pem
 ```
+
+The SVID is valid for one hour (`default_x509_svid_ttl`). If you need a chain
+that is valid at a later time, run `prove.sh` again: the SPIRE Agent gives an
+SVID that is valid at that time.
 
 To put your own value into the SPIFFE ID:
 
@@ -266,8 +382,8 @@ makes them for SPIRE only, and only the `spire` user can use them.
   key in the vTPM, and signd recorded the key attestation in its log. On GCP
   and AWS, the EK fingerprint from the API of the cloud was the same as the EK
   fingerprint that the VM reported. A second run downloaded the agent and the
-  four plugins from a signd release, with the SHA-256 values set as above. It
-  gave the same results on the three clouds.
+  four plugins from a signd release, with a SHA-256 for each file. It gave the
+  same results on the three clouds.
 
 ### What is proven, and what is not
 
@@ -341,8 +457,12 @@ certificate of 24 hours, which the agent renews.
 | `enroll-host`: `the pairing token is unknown, expired, already used or revoked` | A token operates one time, for one hour at most. Make a new token. |
 | `enroll-host`: `this pairing token is for <name>, not <name>` | You gave a host name with the token, and the VM reports a different name. Cloud VMs usually report the full name. Make a token with no host name. |
 | `/dev/tpmrm0: permission denied` in the log of `signd-agent` | `tpm-udev` is not installed. `enroll.sh` installs it. |
+| `SHA256SUMS of the release … has no good signature from the release key` | Do not install the release. Make sure that `SIGND_RELEASE_TAG` is correct and that `scripts/signd/signd-agent-release.pub` is the file from this repository. |
+| `the signed SHA256SUMS of the release … does not list …` | `SIGND_RELEASE_VERSION` is not the version of that release, or the release does not contain the SPIRE plugins. |
 | `setup-spire.sh`: `could not get the team's SPIRE root` | The team has no trust domain. Do step 4. |
-| `setup-spire.sh`: `signd did not sign the SPIRE Server's CA` | The device ID of this VM is not in `server_device_ids`, or the device is revoked. Do step 4 with the full list. |
+| `setup-spire.sh`: `the team's SPIRE root … has the SHA-256 …, not the pinned …` | signd does not serve the root that you pinned with `SPIRE_BUNDLE_SHA256`. The script did not install it. Find the cause before you change the pin. |
+| `setup-spire.sh`: `signd refused to sign the SPIRE Server's CA` | The device ID of this VM is not in `server_device_ids`, or the device is revoked. Do step 4 with the full list. |
+| `setup-spire.sh`: `signd did not sign the SPIRE Server's CA in 90 s` | The message shows the last error of the SPIRE Server. Make sure that `signd-agent` is active and that the VM can connect to the cell. Then run the script again. |
 | A workload gets `connect: permission denied` on the Workload API socket | The directories above the socket must be `0711`. Do not make `/var/lib/spire` with `useradd --create-home`. |
 
 ## Compare with the SSH path
